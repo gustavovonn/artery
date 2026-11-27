@@ -23,3 +23,6 @@
 [submodule "scenarios/LuSTScenario"]
 	path = scenarios/LuSTScenario
 	url = https://github.com/lcodeca/LuSTScenario.git
+[submodule "scenarios/MoSTScenario"]
+	path = scenarios/MoSTScenario
+	url = https://github.com/lcodeca/MoSTScenario.git
