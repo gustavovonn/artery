@@ -22,6 +22,7 @@
 #include <vanetza/geonet/station_type.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <chrono>
 
 namespace artery
@@ -297,8 +298,10 @@ void CpService::captureVdpSnapshot()
     mVdpSnapshot.stationId = static_cast<uint32_t>(mVehicleDataProvider->getStationId());
     mVdpSnapshot.stationType = static_cast<int>(mVehicleDataProvider->getStationType());
     mVdpSnapshot.position = mVehicleDataProvider->position();
-    mVdpSnapshot.referenceLatitude = round(mVehicleDataProvider->latitude(), vanetza::units::degree * boost::units::si::micro) * 10;
-    mVdpSnapshot.referenceLongitude = round(mVehicleDataProvider->longitude(), vanetza::units::degree * boost::units::si::micro) * 10;
+    // TODO: to open Issue on Artery main repository to cover this fix
+    // the fields count 0.1 microdegree: round in 0.1 microdegree (was whole microdegree, x 10)
+    mVdpSnapshot.referenceLatitude = round(mVehicleDataProvider->latitude(), vanetza::units::degree * boost::units::si::micro * boost::units::si::deci);
+    mVdpSnapshot.referenceLongitude = round(mVehicleDataProvider->longitude(), vanetza::units::degree * boost::units::si::micro * boost::units::si::deci);
     mVdpSnapshot.orientationAngleDeciDeg = round(mVehicleDataProvider->heading(), vanetza::units::degree * boost::units::si::deci);
 }
 
@@ -359,6 +362,8 @@ CpService::ObjectVdpSnapshotMap CpService::captureObjectVdpSnapshot(const LocalE
             snap.hasVdpData = true;
             snap.speed = vdpObj.speed();
             snap.heading = vdpObj.heading();
+            snap.acceleration = vdpObj.acceleration();
+            snap.yawRate = vdpObj.yaw_rate();
             snap.stationType = vdpObj.getStationType();
         }
 
@@ -450,12 +455,26 @@ void CpService::capturePerceivedObjectSnapshot(
 
         snap.objectPerceptionQuality = Vanetza_ITS2_ObjectPerceptionQuality_fullConfidence;
 
+        // object dimensions: the simulated object's length and width [0.1 m]
+        auto dimension = [](double metres) {
+            const long dm = std::lround(metres * 10.0);
+            return dm < 1 ? 1L : dm > 255 ? long(Vanetza_ITS2_ObjectDimensionValue_outOfRange) : dm;
+        };
+        snap.lengthDm = dimension(objPtr->getLength().value());
+        snap.widthDm = dimension(objPtr->getWidth().value());
+
         const auto vdpSnapshotIt = objectVdpSnapshots.find(snap.lemId);
         if (vdpSnapshotIt != objectVdpSnapshots.end() && vdpSnapshotIt->second.hasVdpData) {
             const ObjectVdpSnapshot& vdpSnapshot = vdpSnapshotIt->second;
             snap.hasVelocity = true;
             snap.speedMps = vdpSnapshot.speed.value();
-            snap.headingDeg = vdpSnapshot.heading.value();
+
+            // TODO: to open Issue on Artery main repository to cover this fix
+            // Angle::value() is in radians (SI); headingDeg holds degrees, clockwise from north
+            snap.headingDeg = vdpSnapshot.heading.value() * 180.0 / M_PI;
+
+            snap.accelMps2 = vdpSnapshot.acceleration.value();
+            snap.yawRateDegPerS = vdpSnapshot.yawRate.value() * 180.0 / M_PI;
             snap.stationType = static_cast<int>(vdpSnapshot.stationType);
             snap.type = toPOType(vdpSnapshot.stationType);
         }
@@ -1030,6 +1049,13 @@ void addPerceivedObjectContainer(
         po->objectPerceptionQuality = vanetza::asn1::allocate<Vanetza_ITS2_ObjectPerceptionQuality_t>();
         *(po->objectPerceptionQuality) = snap.objectPerceptionQuality;
 
+        po->objectDimensionX = vanetza::asn1::allocate<Vanetza_ITS2_ObjectDimension_t>();
+        po->objectDimensionX->value = snap.lengthDm;
+        po->objectDimensionX->confidence = Vanetza_ITS2_ObjectDimensionConfidence_unavailable;
+        po->objectDimensionY = vanetza::asn1::allocate<Vanetza_ITS2_ObjectDimension_t>();
+        po->objectDimensionY->value = snap.widthDm;
+        po->objectDimensionY->confidence = Vanetza_ITS2_ObjectDimensionConfidence_unavailable;
+
         po->velocity = nullptr;
         if (snap.hasVelocity) {
             po->velocity = vanetza::asn1::allocate<Vanetza_ITS2_Velocity3dWithConfidence_t>();
@@ -1037,8 +1063,31 @@ void addPerceivedObjectContainer(
             auto& polar = po->velocity->choice.polarVelocity;
             polar.velocityMagnitude.speedValue = static_cast<long>(std::round(snap.speedMps * 100.0));
             polar.velocityMagnitude.speedConfidence = Vanetza_ITS2_SpeedConfidence_unavailable;
-            polar.velocityDirection.value = static_cast<long>(std::round(snap.headingDeg * 10.0));
+
+            // TODO: to open Issue on Artery main repository to cover this fix
+            // CDD CartesianAngleValue: 0.1 deg counter-clockwise from x, rounded up (was radians x 10, compass)
+            const double velocityDirection = std::fmod(std::fmod(90.0 - snap.headingDeg, 360.0) + 360.0, 360.0);
+            polar.velocityDirection.value = static_cast<long>(std::ceil(velocityDirection * 10.0 - 1e-9)) % 3600;
             polar.velocityDirection.confidence = Vanetza_ITS2_AngleConfidence_unavailable;
+
+            // acceleration: magnitude in 0.1 m/s^2 and direction in 0.1 deg counter-clockwise from x, both rounded up
+            // (CDD v2.2.1); along the heading, or against it when braking
+            po->acceleration = vanetza::asn1::allocate<Vanetza_ITS2_Acceleration3dWithConfidence_t>();
+            po->acceleration->present = Vanetza_ITS2_Acceleration3dWithConfidence_PR_polarAcceleration;
+            auto& accel = po->acceleration->choice.polarAcceleration;
+            accel.accelerationMagnitude.accelerationMagnitudeValue =
+                std::min(160L, static_cast<long>(std::ceil(std::abs(snap.accelMps2) * 10.0 - 1e-9)));
+            accel.accelerationMagnitude.accelerationConfidence = Vanetza_ITS2_AccelerationConfidence_unavailable;
+            double accelDirection = 90.0 - snap.headingDeg + (snap.accelMps2 < 0.0 ? 180.0 : 0.0);
+            accelDirection = std::fmod(std::fmod(accelDirection, 360.0) + 360.0, 360.0);
+            accel.accelerationDirection.value = static_cast<long>(std::ceil(accelDirection * 10.0 - 1e-9)) % 3600;
+            accel.accelerationDirection.confidence = Vanetza_ITS2_AngleConfidence_unavailable;
+
+            // yaw rate: 1 deg/s, rounded up, positive counter-clockwise (CDD v2.2.1)
+            po->zAngularVelocity = vanetza::asn1::allocate<Vanetza_ITS2_CartesianAngularVelocityComponent_t>();
+            po->zAngularVelocity->value =
+                std::max(-255L, std::min(255L, static_cast<long>(std::ceil(snap.yawRateDegPerS - 1e-9))));
+            po->zAngularVelocity->confidence = Vanetza_ITS2_AngularSpeedConfidence_unavailable;
         }
 
         po->classification = nullptr;

@@ -10,6 +10,7 @@
 #include "artery/application/CaObject.h"
 #include "artery/application/MultiChannelPolicy.h"
 #include "artery/application/VehicleDataProvider.h"
+#include "artery/traci/VehicleController.h"
 #include "artery/utility/round.h"
 #include "artery/utility/simtime_cast.h"
 #include "veins/base/utils/Coord.h"
@@ -23,6 +24,7 @@
 #include <vanetza/facilities/cam_functions.hpp>
 
 #include <chrono>
+#include <cmath>
 
 namespace artery
 {
@@ -69,6 +71,7 @@ void CaService::initialize()
 	ItsG5BaseService::initialize();
 	mNetworkInterfaceTable = &getFacilities().get_const<NetworkInterfaceTable>();
 	mVehicleDataProvider = &getFacilities().get_const<VehicleDataProvider>();
+	mVehicleController = getFacilities().get_const_ptr<traci::VehicleController>();
 	mTimer = &getFacilities().get_const<Timer>();
 	mLocalDynamicMap = &getFacilities().get_mutable<artery::LocalDynamicMap>();
 
@@ -157,7 +160,7 @@ bool CaService::checkSpeedDelta() const
 void CaService::sendCam(const SimTime& T_now)
 {
 	uint16_t genDeltaTimeMod = countTaiMilliseconds(mTimer->getTimeFor(mVehicleDataProvider->updated()));
-	auto cam = createCooperativeAwarenessMessage(*mVehicleDataProvider, genDeltaTimeMod);
+	auto cam = createCooperativeAwarenessMessage(*mVehicleDataProvider, genDeltaTimeMod, mVehicleController);
 
 	mLastCamPosition = mVehicleDataProvider->position();
 	mLastCamSpeed = mVehicleDataProvider->speed();
@@ -202,7 +205,8 @@ SimTime CaService::genCamDcc()
 	return std::min(mGenCamMax, std::max(mGenCamMin, dcc));
 }
 
-vanetza::asn1::Cam createCooperativeAwarenessMessage(const VehicleDataProvider& vdp, uint16_t genDeltaTime)
+vanetza::asn1::Cam createCooperativeAwarenessMessage(const VehicleDataProvider& vdp, uint16_t genDeltaTime,
+		const traci::VehicleController* vehicle)
 {
 	vanetza::asn1::Cam message;
 
@@ -219,8 +223,10 @@ vanetza::asn1::Cam createCooperativeAwarenessMessage(const VehicleDataProvider& 
 	basic.stationType = StationType_passengerCar;
 	basic.referencePosition.altitude.altitudeValue = AltitudeValue_unavailable;
 	basic.referencePosition.altitude.altitudeConfidence = AltitudeConfidence_unavailable;
-	basic.referencePosition.longitude = round(vdp.longitude(), microdegree) * Longitude_oneMicrodegreeEast;
-	basic.referencePosition.latitude = round(vdp.latitude(), microdegree) * Latitude_oneMicrodegreeNorth;
+	// TODO: to open Issue on Artery main repository to cover this fix
+	// the fields count 0.1 microdegree (oneMicrodegree = 10): round in 0.1 microdegree (was whole microdegree, x 10)
+	basic.referencePosition.longitude = round(vdp.longitude(), microdegree * boost::units::si::deci);
+	basic.referencePosition.latitude = round(vdp.latitude(), microdegree * boost::units::si::deci);
 	basic.referencePosition.positionConfidenceEllipse.semiMajorOrientation = HeadingValue_unavailable;
 	basic.referencePosition.positionConfidenceEllipse.semiMajorConfidence =
 			SemiAxisLength_unavailable;
@@ -235,9 +241,11 @@ vanetza::asn1::Cam createCooperativeAwarenessMessage(const VehicleDataProvider& 
 	bvc.speed.speedConfidence = SpeedConfidence_equalOrWithinOneCentimeterPerSec * 3;
 	bvc.driveDirection = vdp.speed().value() >= 0.0 ?
 			DriveDirection_forward : DriveDirection_backward;
-	const double lonAccelValue = vdp.acceleration() / vanetza::units::si::meter_per_second_squared;
+	// TODO: to open Issue on Artery main repository to cover this fix
+	// the field counts 0.1 m/s2 steps: divide by 0.1 m/s2, not by 1 m/s2 (was whole m/s2, truncated)
+	const long lonAccelValue = std::lround(vdp.acceleration() / (0.1 * vanetza::units::si::meter_per_second_squared));
 	// extreme speed changes can occur when SUMO swaps vehicles between lanes (speed is swapped as well)
-	if (lonAccelValue >= -160.0 && lonAccelValue <= 161.0) {
+	if (lonAccelValue >= -160 && lonAccelValue <= 160) {
 		bvc.longitudinalAcceleration.longitudinalAccelerationValue = lonAccelValue * LongitudinalAccelerationValue_pointOneMeterPerSecSquaredForward;
 	} else {
 		bvc.longitudinalAcceleration.longitudinalAccelerationValue = LongitudinalAccelerationValue_unavailable;
@@ -249,7 +257,9 @@ vanetza::asn1::Cam createCooperativeAwarenessMessage(const VehicleDataProvider& 
 	}
 	bvc.curvature.curvatureConfidence = CurvatureConfidence_unavailable;
 	bvc.curvatureCalculationMode = CurvatureCalculationMode_yawRateUsed;
-	bvc.yawRate.yawRateValue = round(vdp.yaw_rate(), degree_per_second) * YawRateValue_degSec_000_01ToLeft * 100.0;
+	// TODO: to open Issue on Artery main repository to cover this fix
+	// round in the field's 0.01 deg/s steps (was rounded to whole deg/s, then x 100)
+	bvc.yawRate.yawRateValue = round(vdp.yaw_rate(), degree_per_second * boost::units::si::centi) * YawRateValue_degSec_000_01ToLeft;
 	if (bvc.yawRate.yawRateValue < -32766 || bvc.yawRate.yawRateValue > 32766) {
 		bvc.yawRate.yawRateValue = YawRateValue_unavailable;
 	}
@@ -257,6 +267,16 @@ vanetza::asn1::Cam createCooperativeAwarenessMessage(const VehicleDataProvider& 
 	bvc.vehicleLength.vehicleLengthConfidenceIndication =
 			VehicleLengthConfidenceIndication_noTrailerPresent;
 	bvc.vehicleWidth = VehicleWidth_unavailable;
+
+	// Vehicle Dimensions
+	if (vehicle) {
+		// SUMO vehicle type, 0.1 m
+		const long length = std::lround(vehicle->getLength().value() * 10.0);
+		const long width = std::lround(vehicle->getWidth().value() * 10.0);
+		bvc.vehicleLength.vehicleLengthValue = length < 1 ? 1 : length >= VehicleLengthValue_outOfRange ?
+				VehicleLengthValue_outOfRange : length;
+		bvc.vehicleWidth = width < 1 ? 1 : width >= VehicleWidth_outOfRange ? VehicleWidth_outOfRange : width;
+	}
 
 	std::string error;
 	if (!message.validate(error)) {

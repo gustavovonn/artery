@@ -14,7 +14,9 @@
 #include <omnetpp/simtime.h>
 #include <vanetza/asn1/cpm.hpp>
 #include <vanetza/btp/data_interface.hpp>
+#include <vanetza/units/acceleration.hpp>
 #include <vanetza/units/angle.hpp>
+#include <vanetza/units/angular_velocity.hpp>
 #include <vanetza/units/velocity.hpp>
 
 #include <cstdint>
@@ -55,6 +57,8 @@ public:
         bool hasVdpData = false;
         vanetza::units::Velocity speed = 0.0 * vanetza::units::si::meter_per_second;
         vanetza::units::Angle heading = vanetza::units::Angle(0.0 * vanetza::units::degree);
+        vanetza::units::Acceleration acceleration = 0.0 * vanetza::units::si::meter_per_second_squared;
+        vanetza::units::AngularVelocity yawRate = 0.0 * vanetza::units::si::radian_per_second;
         vanetza::geonet::StationType stationType = vanetza::geonet::StationType::Unknown;
     };
 
@@ -75,9 +79,14 @@ public:
 
         long objectPerceptionQuality = 0;  // Vanetza_ITS2_ObjectPerceptionQuality_t (typedef long)
 
+        long lengthDm = 0;  // objectDimensionX [0.1 m]
+        long widthDm = 0;   // objectDimensionY [0.1 m]
+
         bool hasVelocity = false;
         double speedMps = 0.0;
         double headingDeg = 0.0;
+        double accelMps2 = 0.0;      // longitudinal [m/s^2]
+        double yawRateDegPerS = 0.0;  // left turn positive [deg/s]
 
         PerceivedObjectType type = PerceivedObjectType::Unknown;
         int stationType = -1;  // vanetza::geonet::StationType as int, -1 = unavailable

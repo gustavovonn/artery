@@ -23,6 +23,16 @@ class NetworkInterfaceTable;
 class Timer;
 class VehicleDataProvider;
 
+}  // namespace artery
+
+namespace traci
+{
+class VehicleController;
+}  // namespace traci
+
+namespace artery
+{
+
 class CaService : public ItsG5BaseService
 {
 	public:
@@ -42,6 +52,7 @@ class CaService : public ItsG5BaseService
 		ChannelNumber mPrimaryChannel = channel::CCH;
 		const NetworkInterfaceTable* mNetworkInterfaceTable = nullptr;
 		const VehicleDataProvider* mVehicleDataProvider = nullptr;
+		const traci::VehicleController* mVehicleController = nullptr;
 		const Timer* mTimer = nullptr;
 		LocalDynamicMap* mLocalDynamicMap = nullptr;
 
@@ -62,7 +73,9 @@ class CaService : public ItsG5BaseService
 		bool mFixedRate;
 };
 
-vanetza::asn1::Cam createCooperativeAwarenessMessage(const VehicleDataProvider&, uint16_t genDeltaTime);
+// vehicle: source of vehicleLength and vehicleWidth, unavailable without one
+vanetza::asn1::Cam createCooperativeAwarenessMessage(const VehicleDataProvider&, uint16_t genDeltaTime,
+		const traci::VehicleController* vehicle = nullptr);
 void addLowFrequencyContainer(vanetza::asn1::Cam&, unsigned pathHistoryLength = 0);
 
 } // namespace artery
